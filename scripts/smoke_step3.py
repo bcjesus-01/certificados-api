@@ -173,9 +173,12 @@ def main(argv: list[str] | None = None) -> int:
     report.check("Exatamente 1 página", page_count(raw) == 1)
     report.check("A4 paisagem", is_landscape_a4(raw))
     plain = CertificateRenderer(base_url, compress=False).render(data).getvalue()
+    report.check("Fonte TrueType embutida (/FontFile2)", b"/FontFile2" in plain)
+    report.check("Fundo JPEG embutido (/DCTDecode)", b"/DCTDecode" in plain)
     report.check(
-        "Acentos em WinAnsi no conteúdo (João, Conceição, Júnior)",
-        all(token in plain for token in (b"Jo\\343o", b"Concei\\347\\343o", b"J\\372nior")),
+        "PDF abaixo do limite de validação por upload (1.000.000 bytes)",
+        len(raw) < 1_000_000,
+        f"{len(raw)} bytes",
     )
 
     # 4. Casos extremos --------------------------------------------------------------

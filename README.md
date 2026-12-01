@@ -180,6 +180,20 @@ Abra <http://localhost:3000>. Para a primeira execução funcionar, `CORS_ORIGIN
 
 ---
 
+### Design do certificado (template)
+
+O PDF é desenhado sobre um fundo pré-pronto, sem gerar nada em disco:
+
+- `app/assets/certificate/circuito-2026/background.jpg`: arte do certificado (brasões, assinaturas dos orientadores, título) já **sem** o parágrafo de texto; JPEG de ~250 KB.
+- `app/assets/fonts/NotoSans-Regular.ttf` (licença OFL em `LICENSE.Noto.txt`): embutida em subconjunto, com suporte completo a acentos.
+- `CertificateTemplate` / `CIRCUITO_2026` em `app/services/certificate_renderer.py` guardam as coordenadas (em pixels da arte original, 2000x1414) do parágrafo e do bloco de autenticidade (QR Code, URL e código).
+
+O texto do parágrafo é fixo para este evento (datas e nome do evento fazem parte da frase); só o nome e a carga horária variam. O nome longo reduz a fonte automaticamente (até 60%) para caber.
+
+**Limite de tamanho:** o PDF assinado precisa ficar abaixo de 1.000.000 bytes, porque é o teto do upload da validação por arquivo. Mantenha o fundo em JPEG (q90) e abaixo de ~400 KB; `tests/test_certificate_renderer.py` e `scripts/smoke_step3.py` verificam isso.
+
+**Novo template:** coloque o fundo em `app/assets/certificate/<nome>/background.jpg` (sem o texto variável), crie outro `CertificateTemplate` com as coordenadas e passe-o em `CertificateRenderer(..., template=...)`.
+
 ## Testes
 
 | Comando | O que valida | Precisa de `.env` real? |

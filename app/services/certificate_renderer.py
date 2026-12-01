@@ -1,8 +1,13 @@
 """Motor de renderização do certificado (ReportLab, A4 paisagem) 100% em RAM.
 
-Segurança: todo texto vindo do usuário é normalizado para a codificação WinAnsi
-(acentos do português preservados) e escapado antes de entrar em ``Paragraph``,
-o que impede injeção de marcação do ReportLab (ex.: ``<img src="file:///...">``).
+O desenho parte de um modelo gráfico (``app/assets/certificate/<modelo>/background.jpg``) que já traz
+moldura, brasões, título e assinaturas dos orientadores. O renderizador escreve por cima apenas o
+parágrafo com o nome e a carga horária, e o bloco de autenticidade (QR Code, código e endereço).
+
+Segurança: todo texto vindo do usuário é normalizado para a codificação WinAnsi (acentos do português
+preservados) e escapado antes de entrar em ``Paragraph``, o que impede injeção de marcação do
+ReportLab (ex.: ``<img src="file:///...">``). Os arquivos de modelo e de fonte são apenas lidos do
+pacote da aplicação (somente leitura); nada é gravado em disco.
 """
 
 from __future__ import annotations
@@ -13,16 +18,18 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
-from reportlab.lib.colors import Color, HexColor
+from reportlab.lib.colors import Color, HexColor, white
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
-from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph
 
@@ -36,11 +43,10 @@ logger = logging.getLogger(__name__)
 
 PAGE_WIDTH, PAGE_HEIGHT = landscape(A4)
 
+_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_FONT = "Helvetica"
-_FONT_BOLD = "Helvetica-Bold"
+_FONT = "NotoSans"
 _MONO = "Courier"
-_MONO_BOLD = "Courier-Bold"
 
 
 class RenderError(Exception):
@@ -49,13 +55,71 @@ class RenderError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class CertificateBranding:
-    """Identidade institucional do cabeçalho (ajuste conforme a instituição)."""
+    """Metadados institucionais gravados nas propriedades do PDF."""
 
-    institution_name: str = "Centro Acadêmico de Ciência da Computação (CACIC)"
-    institution_subtitle: str = "Universidade Estadual de Santa Cruz — UESC"
-    primary_color: str = "#1F3A5F"
-    accent_color: str = "#B08D2E"
+    institution_name: str = "Centro Acadêmico de Ciência da Computação (CACIC) - UESC"
 
+
+@dataclass(frozen=True, slots=True)
+class CertificateTemplate:
+    """Modelo gráfico e geometria do texto. Medidas em pixels do arquivo de fundo (origem no topo)."""
+
+    name: str
+    background_file: str
+    width_px: int
+    height_px: int
+    text_color: str
+    muted_color: str
+    # Parágrafo principal: ``{nome}`` e ``{horas}`` são os únicos campos variáveis.
+    body_text: str
+    body_left: float
+    body_right: float
+    body_top: float
+    body_bottom: float
+    body_font_px: float
+    body_leading: float
+    # Bloco de autenticidade (QR Code, endereço e código).
+    qr_plate_left: float
+    qr_plate_top: float
+    qr_plate_size: float
+    qr_size: float
+    footer_text_left: float
+    footer_text_right: float
+
+    def x(self, px: float) -> float:
+        return px * PAGE_WIDTH / self.width_px
+
+    def y(self, px: float) -> float:
+        """Converte uma coordenada vertical medida do topo (px) para a origem do PDF (embaixo)."""
+        return PAGE_HEIGHT - px * PAGE_HEIGHT / self.height_px
+
+
+# Modelo "Circuito das Profissões 2026": o texto do evento e as datas fazem parte do parágrafo.
+CIRCUITO_2026 = CertificateTemplate(
+    name="circuito-2026",
+    background_file="certificate/circuito-2026/background.jpg",
+    width_px=2000,
+    height_px=1414,
+    text_color="#002D69",
+    muted_color="#3B5478",
+    body_text=(
+        "Certificamos que {nome} participou com êxito no stand de Ciência da Computação no evento "
+        "Circuito das Profissões da UESC - 2026, entre as datas de 01/10/2026 e 02/10/2026, "
+        "contabilizando {horas}."
+    ),
+    body_left=150,
+    body_right=1850,
+    body_top=556,
+    body_bottom=860,
+    body_font_px=54,
+    body_leading=1.35,
+    qr_plate_left=120,
+    qr_plate_top=1054,
+    qr_plate_size=262,
+    qr_size=236,
+    footer_text_left=410,
+    footer_text_right=1660,
+)
 
 _TRANSLITERATION = str.maketrans(
     {"Ł": "L", "ł": "l", "Đ": "D", "đ": "d", "Ħ": "H", "ħ": "h", "ı": "i"}
@@ -134,15 +198,13 @@ def _fit_paragraph(
         size -= 0.5
 
 
+def _register_font(font_bytes: bytes) -> None:
+    if _FONT not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(_FONT, io.BytesIO(font_bytes)))
+
+
 class CertificateRenderer:
     """Desenha o certificado em A4 paisagem e devolve um ``BytesIO`` rebobinado."""
-
-    # Geometria (pontos). Rodapé: caixa de autenticidade; corpo: entre título e rodapé.
-    _FOOTER_X = 44.0
-    _FOOTER_Y = 40.0
-    _FOOTER_H = 108.0
-    _QR_SIZE = 92.0
-    _BODY_SIDE_MARGIN = 80.0
 
     def __init__(
         self,
@@ -150,15 +212,20 @@ class CertificateRenderer:
         branding: CertificateBranding | None = None,
         *,
         compress: bool = True,
+        template: CertificateTemplate = CIRCUITO_2026,
     ) -> None:
         build_validation_url(validation_base_url, uuid4())  # falha rápida se a base for inválida
         self._base_url = validation_base_url
         self._branding = branding or CertificateBranding()
         self._compress = compress
-        self._primary = HexColor(self._branding.primary_color)
-        self._accent = HexColor(self._branding.accent_color)
-        self._ink = HexColor("#2B2B2B")
-        self._muted = HexColor("#5A6270")
+        self._template = template
+        self._ink = HexColor(template.text_color)
+        self._muted = HexColor(template.muted_color)
+        try:
+            self._background = (_ASSETS_DIR / template.background_file).read_bytes()
+            _register_font((_ASSETS_DIR / "fonts" / "NotoSans-Regular.ttf").read_bytes())
+        except OSError as exc:
+            raise RenderError("Arquivos do modelo de certificado não encontrados") from exc
 
     @classmethod
     def from_settings(
@@ -215,198 +282,88 @@ class CertificateRenderer:
         canvas.setCreator("certificados-api")
         canvas.setKeywords(f"certificado, {data.cert_uuid}")
 
-        self._draw_frame(canvas)
-        self._draw_header(canvas)
-        self._draw_title(canvas)
+        # Um ImageReader por renderização: o objeto guarda o cursor do arquivo e não é compartilhável
+        # entre threads (render_async executa várias renderizações em paralelo).
+        canvas.drawImage(
+            ImageReader(io.BytesIO(self._background)), 0, 0, width=PAGE_WIDTH, height=PAGE_HEIGHT
+        )
         self._draw_body(canvas, data)
-        self._draw_footer(canvas, data, url, qr_png)
+        self._draw_authenticity(canvas, data, url, qr_png)
 
         canvas.showPage()
         canvas.save()
 
-    def _draw_frame(self, canvas: Canvas) -> None:
-        canvas.setStrokeColor(self._primary)
-        canvas.setLineWidth(3)
-        canvas.rect(18, 18, PAGE_WIDTH - 36, PAGE_HEIGHT - 36, stroke=1, fill=0)
-        canvas.setStrokeColor(self._accent)
-        canvas.setLineWidth(0.8)
-        canvas.rect(26, 26, PAGE_WIDTH - 52, PAGE_HEIGHT - 52, stroke=1, fill=0)
-        canvas.setFillColor(self._accent)
-        for x, y in (
-            (26, 26), (PAGE_WIDTH - 26, 26), (26, PAGE_HEIGHT - 26), (PAGE_WIDTH - 26, PAGE_HEIGHT - 26)
-        ):
-            canvas.rect(x - 5, y - 5, 10, 10, stroke=0, fill=1)
-
-    @staticmethod
-    def _spaced_width(text: str, font: str, size: float, char_space: float) -> float:
-        return stringWidth(text, font, size) + char_space * max(len(text) - 1, 0)
-
-    def _draw_centered_spaced(
-        self,
-        canvas: Canvas,
-        text: str,
-        y: float,
-        font: str,
-        size: float,
-        char_space: float,
-        color: Color,
-        max_width: float,
-    ) -> None:
-        text = _pdf_safe(text)
-        while size > 7 and self._spaced_width(text, font, size, char_space) > max_width:
-            size -= 0.5
-        width = self._spaced_width(text, font, size, char_space)
-        # O espaçamento entre caracteres (Tc) faz parte do estado gráfico e persistiria
-        # nos textos seguintes: isolamos em save/restore e zeramos ao final.
-        canvas.saveState()
-        text_object = canvas.beginText((PAGE_WIDTH - width) / 2, y)
-        text_object.setFont(font, size)
-        text_object.setFillColor(color)
-        text_object.setCharSpace(char_space)
-        text_object.textOut(text)
-        text_object.setCharSpace(0)
-        canvas.drawText(text_object)
-        canvas.restoreState()
-
-    def _draw_header(self, canvas: Canvas) -> None:
-        max_width = PAGE_WIDTH - 2 * self._BODY_SIDE_MARGIN
-        self._draw_centered_spaced(
-            canvas, self._branding.institution_name.upper(), PAGE_HEIGHT - 60,
-            _FONT_BOLD, 14, 1.2, self._primary, max_width,
-        )
-        self._draw_centered_spaced(
-            canvas, self._branding.institution_subtitle, PAGE_HEIGHT - 76,
-            _FONT, 10, 0.4, self._muted, max_width,
-        )
-
-    def _draw_title(self, canvas: Canvas) -> None:
-        self._draw_centered_spaced(
-            canvas, "CERTIFICADO", PAGE_HEIGHT - 130, _FONT_BOLD, 44, 10, self._primary,
-            PAGE_WIDTH - 2 * self._BODY_SIDE_MARGIN,
-        )
-        y = PAGE_HEIGHT - 150
-        center = PAGE_WIDTH / 2
-        canvas.setStrokeColor(self._accent)
-        canvas.setLineWidth(1.2)
-        canvas.line(center - 110, y, center - 12, y)
-        canvas.line(center + 12, y, center + 110, y)
-        canvas.setFillColor(self._accent)
-        canvas.rect(center - 4, y - 4, 8, 8, stroke=0, fill=1)
-
     def _draw_body(self, canvas: Canvas, data: CertificateRenderData) -> None:
-        width = PAGE_WIDTH - 2 * self._BODY_SIDE_MARGIN
-        left = self._BODY_SIDE_MARGIN
-        top = PAGE_HEIGHT - 170
-        bottom = self._FOOTER_Y + self._FOOTER_H + 16
-        available = top - bottom
-
-        blocks: list[tuple[Paragraph, float, float]] = []  # (parágrafo, altura, espaço depois)
-
-        intro, intro_h = _fit_paragraph(
-            "Certificamos que", name="intro", font=_FONT, color=self._ink,
-            width=width, max_height=24, start_size=14, min_size=14,
+        tpl = self._template
+        width = tpl.x(tpl.body_right - tpl.body_left)
+        max_height = tpl.x(tpl.body_bottom - tpl.body_top)
+        # ``format`` não reinterpreta os valores inseridos: um nome com "{horas}" continua sendo texto.
+        markup = tpl.body_text.format(nome=_markup(data.recipient_name), horas=_markup(data.workload_label))
+        size = tpl.x(tpl.body_font_px)
+        paragraph, height = _fit_paragraph(
+            markup, name="body", font=_FONT, color=self._ink, width=width, max_height=max_height,
+            start_size=size, min_size=size * 0.6, leading_factor=tpl.body_leading,
         )
-        blocks.append((intro, intro_h, 4))
+        paragraph.wrapOn(canvas, width, height)
+        paragraph.drawOn(canvas, tpl.x(tpl.body_left), tpl.y(tpl.body_top) - height)
 
-        name, name_h = _fit_paragraph(
-            _markup(data.recipient_name), name="recipient", font=_FONT_BOLD, color=self._primary,
-            width=width, max_height=76, start_size=34, min_size=11, leading_factor=1.2,
-        )
-        blocks.append((name, name_h, 2))
-
-        if data.recipient_doc:
-            doc, doc_h = _fit_paragraph(
-                f"Documento: {_markup(data.recipient_doc)}", name="doc", font=_FONT, color=self._muted,
-                width=width, max_height=18, start_size=11, min_size=8,
-            )
-            blocks.append((doc, doc_h, 12))
-        else:
-            blocks[-1] = (name, name_h, 12)
-
-        body_markup = (
-            f"participou, na condição de <b>{_markup(data.role)}</b>, "
-            f"do evento <b>{_markup(data.event_name)}</b>, "
-            f"realizado em <b>{_markup(data.event_date)}</b>, "
-            f"com carga horária total de <b>{_markup(data.workload_label)}</b>."
-        )
-        body, body_h = _fit_paragraph(
-            body_markup, name="body", font=_FONT, color=self._ink,
-            width=width, max_height=112, start_size=16, min_size=10, leading_factor=1.45,
-        )
-        blocks.append((body, body_h, 0))
-
-        total = sum(height + gap for _, height, gap in blocks)
-        if total > available:
-            raise RenderError("O conteúdo não cabe na área do corpo do certificado")
-
-        y = top - (available - total) / 2
-        for paragraph, height, gap in blocks:
-            y -= height
-            paragraph.wrapOn(canvas, width, height)
-            paragraph.drawOn(canvas, left, y)
-            y -= gap
-
-    def _draw_footer(
+    def _draw_authenticity(
         self,
         canvas: Canvas,
         data: CertificateRenderData,
         url: str,
         qr_png: io.BytesIO,
     ) -> None:
-        x0, y0, height = self._FOOTER_X, self._FOOTER_Y, self._FOOTER_H
-        box_width = PAGE_WIDTH - 2 * x0
-        canvas.setFillColor(HexColor("#F4F6F9"))
-        canvas.setStrokeColor(HexColor("#C9D1DC"))
-        canvas.setLineWidth(0.8)
-        canvas.roundRect(x0, y0, box_width, height, 4, stroke=1, fill=1)
+        tpl = self._template
+        plate = tpl.x(tpl.qr_plate_size)
+        plate_x = tpl.x(tpl.qr_plate_left)
+        plate_y = tpl.y(tpl.qr_plate_top) - plate
 
-        qr_x, qr_y = x0 + 10, y0 + (height - self._QR_SIZE) / 2
+        # Placa branca: garante o contraste do QR Code sobre o fundo com degradê.
+        canvas.setFillColor(white)
+        canvas.setStrokeColor(HexColor("#C9D3E0"))
+        canvas.setLineWidth(0.8)
+        canvas.roundRect(plate_x, plate_y, plate, plate, 4, stroke=1, fill=1)
+        qr_size = tpl.x(tpl.qr_size)
         qr_png.seek(0)
         canvas.drawImage(
-            ImageReader(qr_png), qr_x, qr_y, width=self._QR_SIZE, height=self._QR_SIZE,
-            preserveAspectRatio=True,
+            ImageReader(qr_png), plate_x + (plate - qr_size) / 2, plate_y + (plate - qr_size) / 2,
+            width=qr_size, height=qr_size, preserveAspectRatio=True,
         )
 
-        text_x = qr_x + self._QR_SIZE + 14
-        text_w = x0 + box_width - 10 - text_x
-        gap = 3.0
-        stack_top = y0 + height - 8
-        available = height - 16
+        text_x = tpl.x(tpl.footer_text_left)
+        text_w = tpl.x(tpl.footer_text_right - tpl.footer_text_left)
+        gap = 4.0
 
         heading, heading_h = _fit_paragraph(
-            "AUTENTICIDADE E VERIFICAÇÃO", name="f-head", font=_FONT_BOLD, color=self._primary,
-            width=text_w, max_height=14, start_size=9, min_size=9, align=TA_LEFT,
+            "Verifique a autenticidade deste certificado", name="f-head", font=_FONT, color=self._ink,
+            width=text_w, max_height=18, start_size=12, min_size=10, align=TA_LEFT,
         )
-        code, code_h = _fit_paragraph(
-            f'Código de verificação (UUID v4): <font name="{_MONO_BOLD}">{data.cert_uuid}</font>',
-            name="f-code", font=_FONT, color=self._ink, width=text_w, max_height=18,
-            start_size=9, min_size=7, align=TA_LEFT,
+        hint, hint_h = _fit_paragraph(
+            "Leia o QR Code ou acesse o endereço abaixo. O portal confirma se o certificado existe, "
+            "de quem é e se continua válido, e também confere a assinatura digital do PDF.",
+            name="f-hint", font=_FONT, color=self._muted, width=text_w, max_height=30,
+            start_size=8.5, min_size=7, align=TA_LEFT, leading_factor=1.3,
         )
         link, link_h = _fit_paragraph(
-            f'Consulta pública: <font name="{_MONO}">{escape(url)}</font>',
-            name="f-url", font=_FONT, color=self._ink, width=text_w, max_height=26,
-            start_size=9, min_size=6.5, align=TA_LEFT, word_wrap="CJK",
+            f'<font name="{_MONO}">{escape(url)}</font>', name="f-url", font=_FONT, color=self._ink,
+            width=text_w, max_height=24, start_size=8.5, min_size=6, align=TA_LEFT, word_wrap="CJK",
         )
-        note_text = (
-            "Documento assinado digitalmente no padrão PAdES. A autenticidade e a integridade "
-            "binária deste arquivo podem ser verificadas no portal público, informando o código "
-            "acima, lendo o QR Code ou enviando este PDF para conferência. "
-            f"Emitido em {data.issued_at_label}."
+        code, code_h = _fit_paragraph(
+            f'Código: <font name="{_MONO}">{data.cert_uuid}</font>', name="f-code", font=_FONT,
+            color=self._ink, width=text_w, max_height=14, start_size=8.5, min_size=6.5, align=TA_LEFT,
         )
-        note_max = available - (heading_h + code_h + link_h) - 3 * gap
-        if note_max < 14:
-            raise RenderError("Rodapé de autenticidade sem espaço para a nota técnica")
         note, note_h = _fit_paragraph(
-            escape(_pdf_safe(note_text)), name="f-note", font=_FONT, color=self._muted,
-            width=text_w, max_height=note_max, start_size=7.5, min_size=6, align=TA_LEFT,
-            leading_factor=1.25,
+            escape(_pdf_safe(f"Documento assinado digitalmente (PAdES). Emitido em {data.issued_at_label}.")),
+            name="f-note", font=_FONT, color=self._muted, width=text_w, max_height=14,
+            start_size=8, min_size=6.5, align=TA_LEFT,
         )
 
-        y = stack_top
-        for paragraph, paragraph_h in (
-            (heading, heading_h), (code, code_h), (link, link_h), (note, note_h)
-        ):
-            y -= paragraph_h
-            paragraph.wrapOn(canvas, text_w, paragraph_h)
+        blocks = [(heading, heading_h), (hint, hint_h), (link, link_h), (code, code_h), (note, note_h)]
+        total = sum(height for _, height in blocks) + gap * (len(blocks) - 1)
+        y = plate_y + (plate + total) / 2  # centraliza o bloco de texto na altura da placa
+        for paragraph, height in blocks:
+            y -= height
+            paragraph.wrapOn(canvas, text_w, height)
             paragraph.drawOn(canvas, text_x, y)
             y -= gap
